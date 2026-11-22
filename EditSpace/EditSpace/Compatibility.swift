@@ -167,6 +167,9 @@ public enum SceneFieldValidator {
 
         switch operation.entity {
         case .object:
+            if let value = fields[SceneField.anchorID.rawValue], value != .null, value.stringValue?.isEmpty != false {
+                errors.append("Field anchorID must be a non-empty identifier or null")
+            }
             requireVector(SceneField.transform.rawValue, count: 16)
             requireVector(SceneField.pivot.rawValue, count: 16)
             requireVector(SceneField.position.rawValue, count: 3)
@@ -263,18 +266,16 @@ public enum SceneFieldValidator {
 
     private static func generativeModifierErrors(_ operation: EditOperation) -> [String] {
         let fields = operation.fields
-        let generativeKeys = [
-            SceneField.prompt.rawValue,
-            SceneField.status.rawValue,
-            SceneField.claimant.rawValue,
-            SceneField.claimID.rawValue,
-            SceneField.responseToClaimID.rawValue,
-            SceneField.resultMeshID.rawValue,
-            SceneField.error.rawValue
+        let generativeKeys: [SceneField] = [
+            .prompt, .status, .requester, .fulfillment, .providerPreference, .entitlement,
+            .claimant, .claimID, .responseToClaimID, .resultCSG, .resultSchemaVersion, .resultMeshID, .error
         ]
         let isGenerative = fields[SceneField.modifierType.rawValue]?.stringValue == ModifierType.generative.rawValue
-            || generativeKeys.contains(where: { fields[$0] != nil })
+            || generativeKeys.contains(where: { fields[$0.rawValue] != nil })
         guard isGenerative else { return [] }
+
+        func isNull(_ field: SceneField) -> Bool { fields[field.rawValue] == .null }
+        func isAbsentOrNull(_ field: SceneField) -> Bool { fields[field.rawValue] == nil || isNull(field) }
 
         var errors: [String] = []
         let status = fields[SceneField.status.rawValue]?.stringValue
@@ -282,7 +283,7 @@ public enum SceneFieldValidator {
             errors.append("Generative status must be pending, running, done, or failed")
         }
 
-        if let bounds = fields[SceneField.bounds.rawValue] {
+        if let bounds = fields[SceneField.bounds.rawValue], bounds != .null {
             guard let object = bounds.objectValue,
                   let minimum = object["min"]?.arrayValue,
                   let maximum = object["max"]?.arrayValue,
@@ -297,9 +298,32 @@ public enum SceneFieldValidator {
             }
         }
 
-        let changesInputs = fields[SceneField.prompt.rawValue] != nil
-            || fields[SceneField.units.rawValue] != nil
-            || fields[SceneField.bounds.rawValue] != nil
+        if let value = fields[SceneField.requester.rawValue], value.stringValue?.isEmpty != false {
+            errors.append("Generative requester must be a non-empty actor ID")
+        }
+        if let value = fields[SceneField.fulfillment.rawValue],
+           value.stringValue.flatMap(GenerativeFulfillment.init(rawValue:)) == nil {
+            errors.append("Generative fulfillment must be self or fulfiller")
+        }
+        if let value = fields[SceneField.providerPreference.rawValue], value != .null {
+            let preference = value.arrayValue?.compactMap(\.stringValue)
+            if preference == nil || preference?.count != value.arrayValue?.count
+                || !GenerativeModifierFields.isValidProviderPreference(preference ?? []) {
+                errors.append("Generative providerPreference must be an array of unique non-empty tokens")
+            }
+        }
+        if let value = fields[SceneField.entitlement.rawValue], value != .null, value.stringValue == nil {
+            errors.append("Generative entitlement must be a string")
+        }
+        if let value = fields[SceneField.resultCSG.rawValue], value != .null, value.objectValue == nil {
+            errors.append("Generative resultCSG must be an object")
+        }
+        if let value = fields[SceneField.resultSchemaVersion.rawValue], value != .null,
+           !isNonNegativeInteger(value) || value.numberValue == 0 {
+            errors.append("Generative resultSchemaVersion must be a positive integer")
+        }
+
+        let changesInputs = GenerativeModifierFields.inputFields.contains { fields[$0.rawValue] != nil }
         if changesInputs && status != GenerativeModifierStatus.pending.rawValue {
             errors.append("Generative input changes must reset status to pending")
         }
@@ -324,27 +348,25 @@ public enum SceneFieldValidator {
 
         switch status.flatMap(GenerativeModifierStatus.init(rawValue:)) {
         case .pending where operation.action == .update:
-            let cleared = [
-                SceneField.claimant.rawValue,
-                SceneField.claimID.rawValue,
-                SceneField.responseToClaimID.rawValue,
-                SceneField.resultMeshID.rawValue,
-                SceneField.error.rawValue
-            ].allSatisfy { fields[$0] == .null }
+            let cleared = [SceneField.claimant, .claimID, .responseToClaimID, .resultMeshID, .error].allSatisfy(isNull)
             if !cleared { errors.append("A pending reset must clear all claim and response fields") }
         case .running:
             if fields[SceneField.claimant.rawValue]?.stringValue != operation.actorID.rawValue
                 || fields[SceneField.claimID.rawValue]?.stringValue != operation.operationID.rawValue {
                 errors.append("A generative claim must identify its actor and operation")
             }
-            if ![SceneField.responseToClaimID, .resultMeshID, .error].allSatisfy({ fields[$0.rawValue] == .null }) {
+            if ![SceneField.responseToClaimID, .resultMeshID, .error].allSatisfy(isNull)
+                || !isAbsentOrNull(.resultCSG) || !isAbsentOrNull(.resultSchemaVersion) {
                 errors.append("A generative claim must clear response fields")
             }
         case .done:
+            let hasCSG = !isAbsentOrNull(.resultCSG)
+            let hasMesh = fields[SceneField.resultMeshID.rawValue]?.stringValue?.isEmpty == false
             guard let claim = fields[SceneField.responseToClaimID.rawValue]?.stringValue,
-                  fields[SceneField.resultMeshID.rawValue]?.stringValue?.isEmpty == false,
-                  fields[SceneField.error.rawValue] == .null else {
-                errors.append("A successful generative response requires claim, mesh, and null error")
+                  isNull(.error),
+                  hasCSG != hasMesh,
+                  !hasCSG || (!isAbsentOrNull(.resultSchemaVersion) && isAbsentOrNull(.resultMeshID)) else {
+                errors.append("A successful generative response requires claim, exactly one result, and null error")
                 break
             }
             if !operation.dependencies.contains(OperationID(rawValue: claim)) {
@@ -352,7 +374,8 @@ public enum SceneFieldValidator {
             }
         case .failed:
             guard let claim = fields[SceneField.responseToClaimID.rawValue]?.stringValue,
-                  fields[SceneField.resultMeshID.rawValue] == .null,
+                  isNull(.resultMeshID),
+                  isAbsentOrNull(.resultCSG),
                   fields[SceneField.error.rawValue]?.stringValue?.isEmpty == false else {
                 errors.append("A failed generative response requires claim, null mesh, and non-empty error")
                 break
