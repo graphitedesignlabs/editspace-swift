@@ -968,7 +968,8 @@ private func operation(
 
     let report = replica.apply(StateSnapshot(state: foreignState))
 
-    #expect(report.failures.isEmpty)
+    // Rejected loudly (a reported failure), but still without touching state.
+    #expect(!report.failures.isEmpty)
     #expect(projectedCreateCount == 1)
     #expect(projectedDeleteCount == 0)
     #expect(projectedFields["name"] == .string("Original"))
@@ -1024,4 +1025,27 @@ private func operation(
     #expect(resolved.stamp == original.stamp)
     #expect(resolved.dependencies == original.dependencies)
     #expect(resolved.fields == original.fields)
+}
+
+@Test func liveEntityHidesMissingAndTombstonedEntities() {
+    let replica = Replica(spaceID: spaceID, bindings: ReplicaBindings(
+        create: { _ in }, update: { _, _, _ in }, delete: { _ in }, setLink: { _, _, _ in }
+    ))
+    #expect(replica.liveEntity(kind: .object, id: objectID) == nil)
+
+    let create = operation(actor: "a", sequence: 1, action: .create, fields: ["name": .string("Cube")])
+    replica.apply([create])
+    #expect(replica.liveEntity(kind: .object, id: objectID)?.fields == ["name": .string("Cube")])
+
+    let delete = operation(actor: "a", sequence: 2, action: .delete, dependencies: [create.operationID])
+    replica.apply([delete])
+    #expect(replica.liveEntity(kind: .object, id: objectID) == nil)
+    #expect(replica.entity(kind: .object, id: objectID) != nil)
+
+    let restore = operation(
+        actor: "a", sequence: 3, action: .create,
+        fields: ["name": .string("Cube 2")], dependencies: [delete.operationID]
+    )
+    replica.apply([restore])
+    #expect(replica.liveEntity(kind: .object, id: objectID)?.fields["name"] == .string("Cube 2"))
 }

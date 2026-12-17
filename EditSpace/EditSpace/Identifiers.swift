@@ -125,6 +125,8 @@ public extension SceneField {
     static let parentID: Self = "parentID"
     /// Physical anchor an object is placed on; its `transform` is relative to it.
     static let anchorID: Self = "anchorID"
+    /// The spatial `frame` an object originated in; its `anchorID` and `transform` belong to that frame.
+    static let frameID: Self = "frameID"
     static let frameA: Self = "frameA"
     static let frameB: Self = "frameB"
     static let bInA: Self = "bInA"

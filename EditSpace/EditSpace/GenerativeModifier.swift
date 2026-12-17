@@ -175,6 +175,33 @@ public enum GenerativeModifierFields {
         return fields
     }
 
+    /// Fields for a `create` that reinstates an already-completed request, for example when
+    /// undoing the deletion of a generated object. `request` is the request field set (see
+    /// ``request(objectID:prompt:bounds:enabled:order:requester:fulfillment:providerPreference:entitlement:)``)
+    /// and must name a requester. The carrying operation needs no claim dependency.
+    /// Returns nil when `resultSchemaVersion` is not positive or the request has no requester.
+    public static func completed(
+        request: [String: Value],
+        claimant: ActorID,
+        claimID: OperationID,
+        resultCSG: [String: Value],
+        resultSchemaVersion: Int
+    ) -> [String: Value]? {
+        guard request[SceneField.requester.rawValue]?.stringValue?.isEmpty == false,
+              let objectID = request[SceneField.objectID.rawValue]?.stringValue,
+              let response = success(
+                objectID: EntityID(rawValue: objectID),
+                claimID: claimID,
+                resultCSG: resultCSG,
+                resultSchemaVersion: resultSchemaVersion
+              ) else { return nil }
+        var fields = request
+        fields.merge(response) { _, completed in completed }
+        fields[SceneField.claimant.rawValue] = .string(claimant.rawValue)
+        fields[SceneField.claimID.rawValue] = .string(claimID.rawValue)
+        return fields
+    }
+
     /// A failed terminal response. Returns nil for an empty diagnostic message.
     public static func failure(
         objectID: EntityID,
@@ -450,6 +477,10 @@ public struct GenerativeLifecycle: Equatable, Sendable {
             $0.targetReference == reference && state.appliedOperationIDs.contains($0.operationID)
         }
         guard let epochIndex = history.lastIndex(where: { writesStatus($0, .pending) }) else {
+            if let creator = history.first, creator.action == .create,
+               let completed = resolveCompletedCreate(creator, modifierID: modifierID, members: Array(history.dropFirst()), request: request) {
+                return completed
+            }
             return resolve(modifierID: modifierID, registers: fields, creatorActorID: entity.creationStamp.actorID)
         }
         let epoch = history[epochIndex]
@@ -484,29 +515,13 @@ public struct GenerativeLifecycle: Equatable, Sendable {
             status = outcome.status
             result = outcome.result
             error = outcome.error
-            if case .csg(var csg, var schemaVersion)? = result,
-               let responseIndex = members.firstIndex(of: response) {
-                var acceptedEdits: Set<OperationID> = [response.operationID]
-                for operation in members[(responseIndex + 1)...] where isResultEdit(operation) {
-                    guard operation.dependencies.contains(where: acceptedEdits.contains) else { continue }
-                    let editFields = operation.fields
-                    if let mesh = editFields[SceneField.resultMeshID.rawValue], mesh != .null { continue }
-                    var editedCSG = csg
-                    var editedVersion = schemaVersion
-                    if let value = editFields[SceneField.resultCSG.rawValue] {
-                        guard let object = value.objectValue else { continue }
-                        editedCSG = object
-                    }
-                    if let value = editFields[SceneField.resultSchemaVersion.rawValue] {
-                        guard let version = positiveInteger(value) else { continue }
-                        editedVersion = version
-                    }
-                    csg = editedCSG
-                    schemaVersion = editedVersion
-                    acceptedEdits.insert(operation.operationID)
-                    accepted.insert(operation.operationID)
-                }
-                result = .csg(csg, schemaVersion: schemaVersion)
+            if let responseIndex = members.firstIndex(of: response) {
+                result = applyResultEdits(
+                    to: result,
+                    response: response,
+                    following: members[(responseIndex + 1)...],
+                    accepted: &accepted
+                )
             }
         }
 
@@ -527,6 +542,75 @@ public struct GenerativeLifecycle: Equatable, Sendable {
             error: error,
             ignoredOperationIDs: ignored
         )
+    }
+
+    /// A completed create is both the epoch and the accepted response of its incarnation.
+    /// Returns nil when `creator` is not a well-formed completed create.
+    private static func resolveCompletedCreate(
+        _ creator: EditOperation,
+        modifierID: EntityID,
+        members: [EditOperation],
+        request: GenerativeRequest
+    ) -> GenerativeLifecycle? {
+        let fields = creator.fields
+        guard writesStatus(creator, .done),
+              let claimant = fields[SceneField.claimant.rawValue]?.stringValue.map(ActorID.init(rawValue:)),
+              let claimID = fields[SceneField.claimID.rawValue]?.stringValue.map(OperationID.init(rawValue:)),
+              fields[SceneField.responseToClaimID.rawValue]?.stringValue == claimID.rawValue,
+              claimant == request.requester || request.fulfillment == .fulfiller,
+              let outcome = responseResult(fields), outcome.status == .done else {
+            return nil
+        }
+        var accepted: Set<OperationID> = [creator.operationID]
+        let result = applyResultEdits(to: outcome.result, response: creator, following: members[...], accepted: &accepted)
+        let ignored = members.filter { operation in
+            (writesStatus(operation, .running) || isResponse(operation) || isResultEdit(operation))
+                && !accepted.contains(operation.operationID)
+        }.map(\.operationID)
+        return GenerativeLifecycle(
+            modifierID: modifierID,
+            status: .done,
+            request: request,
+            epochOperationID: creator.operationID,
+            claimant: claimant,
+            claimID: claimID,
+            responseOperationID: creator.operationID,
+            result: result,
+            error: nil,
+            ignoredOperationIDs: ignored
+        )
+    }
+
+    /// Overlays accepted result edits, in replay order, on a CSG result. An edit is accepted
+    /// when it depends on `response` or an earlier accepted edit.
+    private static func applyResultEdits(
+        to result: GenerativeResult?,
+        response: EditOperation,
+        following members: ArraySlice<EditOperation>,
+        accepted: inout Set<OperationID>
+    ) -> GenerativeResult? {
+        guard case .csg(var csg, var schemaVersion)? = result else { return result }
+        var acceptedEdits: Set<OperationID> = [response.operationID]
+        for operation in members where isResultEdit(operation) {
+            guard operation.dependencies.contains(where: acceptedEdits.contains) else { continue }
+            let editFields = operation.fields
+            if let mesh = editFields[SceneField.resultMeshID.rawValue], mesh != .null { continue }
+            var editedCSG = csg
+            var editedVersion = schemaVersion
+            if let value = editFields[SceneField.resultCSG.rawValue] {
+                guard let object = value.objectValue else { continue }
+                editedCSG = object
+            }
+            if let value = editFields[SceneField.resultSchemaVersion.rawValue] {
+                guard let version = positiveInteger(value) else { continue }
+                editedVersion = version
+            }
+            csg = editedCSG
+            schemaVersion = editedVersion
+            acceptedEdits.insert(operation.operationID)
+            accepted.insert(operation.operationID)
+        }
+        return .csg(csg, schemaVersion: schemaVersion)
     }
 
     /// Register evaluation: resolves a lifecycle from materialized fields alone. It cannot apply

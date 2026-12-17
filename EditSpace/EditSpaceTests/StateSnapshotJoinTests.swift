@@ -230,3 +230,28 @@ private func snapshot(_ operations: [EditOperation]) -> StateSnapshot {
         _ = try local.merging(foreign)
     }
 }
+
+@Test func replicaReportsSnapshotsFromDifferentSpaces() {
+    var projected = 0
+    let replica = Replica(
+        spaceID: joinSpaceID,
+        bindings: ReplicaBindings(
+            create: { _ in projected += 1 },
+            update: { _, _, _ in projected += 1 },
+            delete: { _ in projected += 1 },
+            setLink: { _, _, _ in }
+        )
+    )
+    let foreign = StateSnapshot(
+        state: SpaceState(spaceID: SpaceID(rawValue: "foreign"))
+    )
+
+    let merged = replica.merge(foreign)
+    let applied = replica.apply(foreign)
+
+    #expect(merged.failures.count == 1)
+    #expect(merged.failures.first?.reference.kind == .space)
+    #expect(merged.failures.first?.message.contains("foreign") == true)
+    #expect(applied.failures.count == 1)
+    #expect(projected == 0)
+}

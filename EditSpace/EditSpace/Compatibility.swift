@@ -170,6 +170,9 @@ public enum SceneFieldValidator {
             if let value = fields[SceneField.anchorID.rawValue], value != .null, value.stringValue?.isEmpty != false {
                 errors.append("Field anchorID must be a non-empty identifier or null")
             }
+            if let value = fields[SceneField.frameID.rawValue], value != .null, value.stringValue?.isEmpty != false {
+                errors.append("Field frameID must be a non-empty identifier or null")
+            }
             requireVector(SceneField.transform.rawValue, count: 16)
             requireVector(SceneField.pivot.rawValue, count: 16)
             requireVector(SceneField.position.rawValue, count: 3)
@@ -323,20 +326,26 @@ public enum SceneFieldValidator {
             errors.append("Generative resultSchemaVersion must be a positive integer")
         }
 
+        let isGenerativeCreate = operation.action == .create
+            && fields[SceneField.modifierType.rawValue]?.stringValue == ModifierType.generative.rawValue
+        // A completed create reinstates a stored result (for example undo of a delete)
+        // without a new request → claim → response round. It is self-contained, so it
+        // carries its inputs with status done and needs no claim dependency.
+        let isCompletedCreate = isGenerativeCreate && status == GenerativeModifierStatus.done.rawValue
+
         let changesInputs = GenerativeModifierFields.inputFields.contains { fields[$0.rawValue] != nil }
-        if changesInputs && status != GenerativeModifierStatus.pending.rawValue {
+        if changesInputs && status != GenerativeModifierStatus.pending.rawValue && !isCompletedCreate {
             errors.append("Generative input changes must reset status to pending")
         }
 
-        if operation.action == .create,
-           fields[SceneField.modifierType.rawValue]?.stringValue == ModifierType.generative.rawValue {
+        if isGenerativeCreate {
             if fields[SceneField.prompt.rawValue]?.stringValue?.isEmpty != false {
                 errors.append("A generative request requires a non-empty prompt")
             }
             if fields[SceneField.units.rawValue]?.stringValue != "meters" {
                 errors.append("Generative units must be meters")
             }
-            if status != GenerativeModifierStatus.pending.rawValue {
+            if status != GenerativeModifierStatus.pending.rawValue && !isCompletedCreate {
                 errors.append("A generative request must begin pending")
             }
             if fields[SceneField.objectID.rawValue]?.stringValue?.isEmpty != false
@@ -359,6 +368,8 @@ public enum SceneFieldValidator {
                 || !isAbsentOrNull(.resultCSG) || !isAbsentOrNull(.resultSchemaVersion) {
                 errors.append("A generative claim must clear response fields")
             }
+        case .done where isCompletedCreate:
+            errors.append(contentsOf: completedCreateErrors(fields))
         case .done:
             let hasCSG = !isAbsentOrNull(.resultCSG)
             let hasMesh = fields[SceneField.resultMeshID.rawValue]?.stringValue?.isEmpty == false
@@ -385,6 +396,34 @@ public enum SceneFieldValidator {
             }
         default:
             break
+        }
+        return errors
+    }
+
+    /// Rules for a `create` of an already-completed generative modifier. Absent and null
+    /// are equivalent here because a create starts a fresh field set.
+    private static func completedCreateErrors(_ fields: [String: Value]) -> [String] {
+        func isAbsentOrNull(_ field: SceneField) -> Bool { fields[field.rawValue] == nil || fields[field.rawValue] == .null }
+        func nonEmpty(_ field: SceneField) -> String? {
+            fields[field.rawValue]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        var errors: [String] = []
+        guard let requester = nonEmpty(.requester),
+              let claimant = nonEmpty(.claimant),
+              let claimID = nonEmpty(.claimID),
+              fields[SceneField.responseToClaimID.rawValue]?.stringValue == claimID else {
+            return ["A completed generative create requires requester, claimant, claimID, and responseToClaimID equal to claimID"]
+        }
+        let fulfillment = fields[SceneField.fulfillment.rawValue]?.stringValue
+        if claimant != requester && fulfillment != GenerativeFulfillment.fulfiller.rawValue {
+            errors.append("A completed generative create's claimant must be its requester unless fulfillment is fulfiller")
+        }
+        let hasCSG = !isAbsentOrNull(.resultCSG)
+        let hasMesh = nonEmpty(.resultMeshID) != nil
+        if !isAbsentOrNull(.error)
+            || hasCSG == hasMesh
+            || (hasCSG && (isAbsentOrNull(.resultSchemaVersion) || !isAbsentOrNull(.resultMeshID))) {
+            errors.append("A completed generative create requires exactly one result and a null error")
         }
         return errors
     }

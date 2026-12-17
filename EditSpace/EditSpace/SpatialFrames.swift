@@ -98,6 +98,9 @@ public struct SpatialFrameLink: Equatable, Sendable {
     public let method: SpatialAlignmentMethod?
     public let createdAt: Date?
     public let operationID: OperationID
+    /// Stamp of the creating operation. Among links between the same pair of frames,
+    /// the one with the greatest stamp supersedes the others.
+    public let stamp: OperationStamp
 }
 
 /// Resolves spatial-frame islands deterministically from immutable EditSpace history.
@@ -106,38 +109,83 @@ public struct SpatialFrameGraph: Sendable {
     public let links: [SpatialFrameLink]
 
     public init(operations: [EditOperation]) {
+        self.init(records: operations.compactMap { operation in
+            guard operation.action == .create, operation.entity == .object,
+                  let targetID = operation.targetID else { return nil }
+            return Record(
+                id: targetID,
+                fields: operation.fields,
+                createdAt: operation.createdAt,
+                actorID: operation.actorID,
+                operationID: operation.operationID,
+                stamp: operation.stamp
+            )
+        })
+    }
+
+    /// Resolves frames and links from materialized state, for example after loading or
+    /// joining state snapshots. Snapshots do not carry `createdAt`, so frames resolved
+    /// this way order roots by creating actor and operation ID.
+    public init(state: SpaceState) {
+        self.init(records: state.visibleEntities.values.compactMap { entity in
+            guard entity.reference.kind == .object else { return nil }
+            return Record(
+                id: entity.reference.id,
+                fields: entity.fields,
+                createdAt: nil,
+                actorID: entity.creationStamp.actorID,
+                operationID: entity.createdBy,
+                stamp: entity.creationStamp
+            )
+        })
+    }
+
+    private struct Record {
+        let id: EntityID
+        let fields: [String: Value]
+        let createdAt: Date?
+        let actorID: ActorID
+        let operationID: OperationID
+        let stamp: OperationStamp
+    }
+
+    private init(records: [Record]) {
         var parsedFrames: [EntityID: SpatialFrame] = [:]
-        var parsedLinks: [SpatialFrameLink] = []
-        for operation in operations where operation.action == .create && operation.entity == .object {
-            guard let targetID = operation.targetID,
-                  let objectType = operation.fields[SceneField.objectType.rawValue]?.stringValue else { continue }
+        var linksByPair: [Set<EntityID>: SpatialFrameLink] = [:]
+        for record in records {
+            guard let objectType = record.fields[SceneField.objectType.rawValue]?.stringValue else { continue }
             if objectType == SpatialFrameProfile.frameObjectType {
-                parsedFrames[targetID] = SpatialFrame(
-                    id: targetID,
-                    createdAt: operation.createdAt,
-                    actorID: operation.actorID,
-                    operationID: operation.operationID
+                parsedFrames[record.id] = SpatialFrame(
+                    id: record.id,
+                    createdAt: record.createdAt,
+                    actorID: record.actorID,
+                    operationID: record.operationID
                 )
             } else if objectType == SpatialFrameProfile.frameLinkObjectType,
-                      let frameA = operation.fields[SceneField.frameA.rawValue]?.stringValue,
-                      let frameB = operation.fields[SceneField.frameB.rawValue]?.stringValue,
-                      let values = operation.fields[SceneField.bInA.rawValue]?.arrayValue?.compactMap(\.numberValue),
+                      let frameA = record.fields[SceneField.frameA.rawValue]?.stringValue,
+                      let frameB = record.fields[SceneField.frameB.rawValue]?.stringValue,
+                      let values = record.fields[SceneField.bInA.rawValue]?.arrayValue?.compactMap(\.numberValue),
                       let matrix = SpatialMatrix(values) {
-                parsedLinks.append(SpatialFrameLink(
-                    id: targetID,
+                let link = SpatialFrameLink(
+                    id: record.id,
                     frameA: EntityID(rawValue: frameA),
                     frameB: EntityID(rawValue: frameB),
                     bInA: matrix,
-                    method: operation.fields[SceneField.alignmentMethod.rawValue]?.stringValue.map {
+                    method: record.fields[SceneField.alignmentMethod.rawValue]?.stringValue.map {
                         SpatialAlignmentMethod(rawValue: $0)
                     },
-                    createdAt: operation.createdAt,
-                    operationID: operation.operationID
-                ))
+                    createdAt: record.createdAt,
+                    operationID: record.operationID,
+                    stamp: record.stamp
+                )
+                // A newer measurement between the same pair, in either direction, supersedes.
+                let pair: Set<EntityID> = [link.frameA, link.frameB]
+                if let existing = linksByPair[pair], !(existing.stamp < link.stamp) { continue }
+                linksByPair[pair] = link
             }
         }
         frames = parsedFrames
-        links = parsedLinks.sorted(by: Self.linkComesBefore)
+        links = linksByPair.values.sorted(by: Self.linkComesBefore)
     }
 
     public var rootFrameID: EntityID? {

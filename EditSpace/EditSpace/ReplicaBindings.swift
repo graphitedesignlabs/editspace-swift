@@ -122,6 +122,27 @@ public struct ReplicaApplicationFailure: Equatable, Sendable {
         self.reference = reference
         self.message = message
     }
+
+    /// A snapshot that could not be joined at all, reported against the space.
+    static func snapshotRejected(spaceID: SpaceID, error: Error) -> ReplicaApplicationFailure {
+        let message: String
+        if case SnapshotJoinError.spaceMismatch(let expected, let actual) = error {
+            message = "Snapshot space \(actual.rawValue) does not match replica space \(expected.rawValue)"
+        } else {
+            message = "Snapshot join failed: \(error)"
+        }
+        EditSpaceInstrumentation.log(
+            "replica.snapshotRejected",
+            keywords: ["replica", "snapshot", "merge"],
+            "space=\(spaceID.rawValue) problem=\(message)",
+            level: .error
+        )
+        return ReplicaApplicationFailure(
+            operationID: nil,
+            reference: EntityReference(kind: .space, id: EntityID(rawValue: spaceID.rawValue)),
+            message: message
+        )
+    }
 }
 
 public struct ReplicaApplicationReport: Equatable, Sendable {
@@ -167,6 +188,15 @@ public final class Replica {
         state.entity(kind: kind, id: id)
     }
 
+    /// The resolved state of a live entity: nil when it was never created or a
+    /// delete has tombstoned it. Producers use it to emit sparse updates that
+    /// carry only the fields they actually change, and to choose between
+    /// `update` (live) and `create` (missing or deleted).
+    public func liveEntity(kind: EntityKind, id: EntityID) -> EntityState? {
+        guard !state.isTombstoned(EntityReference(kind: kind, id: id)) else { return nil }
+        return state.entity(kind: kind, id: id)
+    }
+
     /// Resolves a batch and invokes the attached functions only for visible changes.
     @discardableResult
     public func apply(_ operations: [EditOperation]) -> ReplicaApplicationReport {
@@ -198,7 +228,7 @@ public final class Replica {
     /// attached application projection once.
     @discardableResult
     public func apply(_ snapshot: StateSnapshot) -> ReplicaApplicationReport {
-        guard snapshot.spaceID == spaceID else { return ReplicaApplicationReport() }
+        guard snapshot.spaceID == spaceID else { return spaceMismatchReport(snapshot) }
         return materializer.replace(&state, with: snapshot, using: bindings)
     }
 
@@ -206,8 +236,19 @@ public final class Replica {
     /// changes. Applying the same snapshot repeatedly is projection-idempotent.
     @discardableResult
     public func merge(_ snapshot: StateSnapshot) -> ReplicaApplicationReport {
-        guard snapshot.spaceID == spaceID else { return ReplicaApplicationReport() }
+        guard snapshot.spaceID == spaceID else { return spaceMismatchReport(snapshot) }
         return materializer.merge(&state, with: snapshot, using: bindings)
+    }
+
+    /// A snapshot for another space is rejected as a failure rather than an
+    /// empty report, so callers can't mistake it for a successful no-op join.
+    private func spaceMismatchReport(_ snapshot: StateSnapshot) -> ReplicaApplicationReport {
+        ReplicaApplicationReport(failures: [
+            ReplicaApplicationFailure.snapshotRejected(
+                spaceID: spaceID,
+                error: SnapshotJoinError.spaceMismatch(expected: spaceID, actual: snapshot.spaceID)
+            )
+        ])
     }
 }
 
@@ -222,7 +263,9 @@ public extension Materializer {
         do {
             try state.merge(snapshot)
         } catch {
-            return ReplicaApplicationReport()
+            return ReplicaApplicationReport(failures: [
+                ReplicaApplicationFailure.snapshotRejected(spaceID: state.spaceID, error: error)
+            ])
         }
 
         var failures: [ReplicaApplicationFailure] = []
